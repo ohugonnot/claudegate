@@ -211,7 +211,7 @@ Single-file SPA at `internal/api/static/index.html`, embedded via `//go:embed`. 
 
 ## Known Limitations and Future Work
 
-- Per-IP rate limiting is opt-in via `CLAUDEGATE_RATE_LIMIT` (default `0` = disabled). When disabled, there is no protection against job submission floods.
+- Per-IP rate limiting is opt-in via `CLAUDEGATE_RATE_LIMIT` (default `0` = disabled). When disabled, there is no protection against job submission floods. The client IP comes from `X-Real-IP` or the last `X-Forwarded-For` entry only when the peer is loopback or private (the proxy); otherwise it is `RemoteAddr`.
 - CORS is opt-in via `CLAUDEGATE_CORS_ORIGINS`. If not configured, cross-origin requests from SPAs will fail.
 - Webhook payload is minimal: `job_id`, `status`, `result`, `error` — does not include the full job object.
 - Jobs in the in-memory channel at shutdown time are lost. `Recovery()` on next start handles jobs that were already `processing`, but freshly enqueued jobs that never left the channel are dropped. True drain-on-shutdown would require flushing the channel before exit.

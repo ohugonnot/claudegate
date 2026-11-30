@@ -470,6 +470,8 @@ CLAUDEGATE_LISTEN_ADDR=127.0.0.1:8080
 
 > **Important:** SSE streaming requires the proxy to flush packets immediately. Without this, SSE connections will hang until the job finishes.
 
+> **Client IP and rate limiting:** ClaudeGate trusts `X-Real-IP`, then the last `X-Forwarded-For` entry, only when the request comes from a loopback or private address (your proxy, or a Docker bridge). A request that reaches ClaudeGate directly is limited on its own address, so a client cannot dodge the limit by forging these headers. The configs below set them correctly.
+
 ### Apache
 
 ```apache

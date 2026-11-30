@@ -1,7 +1,9 @@
 package api
 
 import (
+	"net"
 	"net/http"
+	"net/netip"
 	"strings"
 	"sync"
 	"time"
@@ -86,19 +88,25 @@ func RateLimit(rps int) Middleware {
 	}
 }
 
-// clientIP extracts the real client IP, respecting X-Forwarded-For when behind a proxy.
+// clientIP returns the address to rate-limit on. Proxy headers are trusted only
+// when the direct peer is a local or private address (the reverse proxy, possibly
+// across a Docker bridge): a remote client can write any header it likes.
 func clientIP(r *http.Request) string {
-	if fwd := r.Header.Get("X-Forwarded-For"); fwd != "" {
-		// X-Forwarded-For may be "client, proxy1, proxy2" — take the first.
-		if idx := strings.Index(fwd, ","); idx != -1 {
-			return strings.TrimSpace(fwd[:idx])
-		}
-		return strings.TrimSpace(fwd)
+	peer := r.RemoteAddr
+	if host, _, err := net.SplitHostPort(peer); err == nil {
+		peer = host
 	}
-	// Strip port from RemoteAddr.
-	addr := r.RemoteAddr
-	if idx := strings.LastIndex(addr, ":"); idx != -1 {
-		return addr[:idx]
+	addr, err := netip.ParseAddr(peer)
+	if err != nil || !(addr.IsLoopback() || addr.IsPrivate()) {
+		return peer
 	}
-	return addr
+	if ip, err := netip.ParseAddr(strings.TrimSpace(r.Header.Get("X-Real-IP"))); err == nil {
+		return ip.String()
+	}
+	// The proxy appends the address it saw: the last entry. Earlier ones come from the client.
+	fwd := r.Header.Get("X-Forwarded-For")
+	if ip, err := netip.ParseAddr(strings.TrimSpace(fwd[strings.LastIndex(fwd, ",")+1:])); err == nil {
+		return ip.String()
+	}
+	return peer
 }
