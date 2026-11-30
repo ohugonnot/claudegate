@@ -8,17 +8,24 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: mutation-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   gooze:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
+    continue-on-error: true # report only: a gooze or install failure never blocks a PR
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0 # --diff needs the base branch history
+          persist-credentials: false
 
       - name: Setup Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version-file: 'go.mod'
 
@@ -27,17 +34,18 @@ jobs:
       - name: Install gooze
         run: GOTOOLCHAIN=go1.27.3 go install gooze.dev/pkg/gooze@v1.3.0
 
-      # Pull requests: mutate only the lines the PR changes, report only.
-      # Add --threshold-diff-total 80 to fail the job below 80%.
-      - name: Mutation testing (changed lines)
+      # Pull requests: mutate the files the PR changes (whole files, not only
+      # the changed lines), report only. A diff threshold would fail a PR for
+      # old untested code in a file it touches.
+      - name: Mutation testing (changed files)
         if: github.event_name == 'pull_request'
         env:
           BASE_REF: ${{ github.base_ref }}
-        run: gooze run --diff "origin/$BASE_REF" ./...
+        run: gooze run --no-update-check --diff "origin/$BASE_REF" ./...
 
       # Run the workflow by hand to mutate the whole module.
       - name: Mutation testing (whole module)
         if: github.event_name == 'workflow_dispatch'
         run: |
-          gooze run -p 2 ./...
-          gooze report view
+          gooze run --no-update-check -p 2 ./...
+          gooze report view --no-update-check

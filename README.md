@@ -590,6 +590,18 @@ claudegate/
 | **Job ID only in channel** | Enqueueing the ID rather than the full `Job` struct keeps the channel payload tiny and ensures workers always read the latest state from the DB. |
 | **Constant-time key comparison** | Timing attacks on string equality are a real class of vulnerability for authentication secrets. `subtle.ConstantTimeCompare` costs nothing and closes the vector. |
 
+## Tests
+
+```bash
+go test ./...
+```
+
+CI runs the suite on every push. A second workflow, **Mutation**, runs [gooze](https://gooze.dev) mutation testing: on a pull request it mutates the files the PR changes and reports surviving mutants without blocking the merge; run it by hand from the Actions tab to cover the whole module.
+
+## Contributors
+
+Thanks to [@mouse-blink](https://github.com/mouse-blink) for the mutation testing workflow.
+
 ## License
 
 MIT — see [LICENSE](LICENSE).

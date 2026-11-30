@@ -5,3 +5,5 @@ CLAUDE.md
 *.db-wal
 *.db-shm
 .env
+.gooze-reports/
+.gooze.log
