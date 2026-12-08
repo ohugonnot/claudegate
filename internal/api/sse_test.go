@@ -4,9 +4,11 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -21,17 +23,8 @@ func TestStreamSSE_LongJob_SurvivesWriteTimeoutWithHeartbeat(t *testing.T) {
 	sseHeartbeat = 50 * time.Millisecond
 	t.Cleanup(func() { sseHeartbeat = oldHeartbeat })
 
-	store, err := job.NewSQLiteStore(":memory:")
-	if err != nil {
-		t.Fatalf("NewSQLiteStore: %v", err)
-	}
-	cfg := testConfig()
-	h := NewHandler(store, queue.New(cfg, store), cfg)
-	mux := http.NewServeMux()
-	h.RegisterRoutes(mux)
-
 	const writeTimeout = 300 * time.Millisecond
-	srv := httptest.NewUnstartedServer(Auth(cfg.APIKeys)(mux))
+	srv := httptest.NewUnstartedServer(productionChain(t, newMemoryStore(t)))
 	srv.Config.WriteTimeout = writeTimeout
 	srv.Start()
 	defer srv.Close()
@@ -66,4 +59,71 @@ func TestStreamSSE_LongJob_SurvivesWriteTimeoutWithHeartbeat(t *testing.T) {
 		}
 	}
 	t.Fatalf("no heartbeat after %v (stream closed by write timeout?): %v", time.Since(start), scanner.Err())
+}
+
+// A client that stops reading must not pin the handler: the per-write deadline frees it.
+func TestStreamSSE_ClientNeverReads_HandlerReturns(t *testing.T) {
+	// Not parallel: it overrides the package-level write timeout.
+	oldWriteTimeout := sseWriteTimeout
+	sseWriteTimeout = 200 * time.Millisecond
+	t.Cleanup(func() { sseWriteTimeout = oldWriteTimeout })
+
+	// Larger than the loopback socket buffers, so the first event blocks in the kernel.
+	const promptBytes = 32 << 20
+	store := newMemoryStore(t)
+	stalled := &job.Job{ID: "stalled", Prompt: strings.Repeat("x", promptBytes), Model: "haiku", CreatedAt: time.Now()}
+	if err := store.Create(context.Background(), stalled); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+
+	chain := productionChain(t, store)
+	handlerReturned := make(chan struct{})
+	var once sync.Once
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer once.Do(func() { close(handlerReturned) })
+		chain.ServeHTTP(w, r)
+	}))
+	defer srv.Close()
+
+	conn, err := net.Dial("tcp", srv.Listener.Addr().String())
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	// Closed before srv.Close, which would otherwise wait on a handler still blocked in a write.
+	defer conn.Close()
+	request := "GET /api/v1/jobs/stalled/sse HTTP/1.1\r\nHost: claudegate\r\nX-API-Key: " + apiKey() + "\r\n\r\n"
+	if _, err := conn.Write([]byte(request)); err != nil {
+		t.Fatalf("Write request: %v", err)
+	}
+
+	const bound = 5 * time.Second
+	select {
+	case <-handlerReturned:
+	case <-time.After(bound):
+		t.Fatalf("handler still blocked %v after the client stopped reading (write timeout %v)", bound, sseWriteTimeout)
+	}
+}
+
+func newMemoryStore(t *testing.T) *job.SQLiteStore {
+	t.Helper()
+	store, err := job.NewSQLiteStore(":memory:")
+	if err != nil {
+		t.Fatalf("NewSQLiteStore: %v", err)
+	}
+	return store
+}
+
+// productionChain wires the handler behind the same middleware chain as cmd/claudegate.
+func productionChain(t *testing.T, store *job.SQLiteStore) http.Handler {
+	t.Helper()
+	cfg := testConfig()
+	mux := http.NewServeMux()
+	NewHandler(store, queue.New(cfg, store), cfg).RegisterRoutes(mux)
+	return Chain(mux,
+		CORS(cfg.CORSOrigins),
+		RequestID,
+		Logging,
+		Auth(cfg.APIKeys),
+		RateLimit(cfg.RateLimit),
+	)
 }
