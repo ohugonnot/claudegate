@@ -33,7 +33,8 @@ func Run(ctx context.Context, claudePath, model, prompt, systemPrompt string, w 
 	if systemPrompt != "" {
 		args = append(args, "--system-prompt", systemPrompt)
 	}
-	args = append(args, prompt)
+	// "--" stops a prompt like "--version" from being parsed as a CLI flag.
+	args = append(args, "--", prompt)
 
 	cmd := exec.CommandContext(ctx, claudePath, args...)
 	cmd.Env = filteredEnv()
