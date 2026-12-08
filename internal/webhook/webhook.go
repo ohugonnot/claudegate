@@ -3,11 +3,13 @@ package webhook
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"math/rand"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"syscall"
 	"time"
@@ -19,6 +21,12 @@ const (
 	retryCap      = 5 * time.Minute
 )
 
+// errRedirect marks a 3xx answer: redirects are never followed, so retrying is pointless.
+var errRedirect = errors.New("redirect refused")
+
+// One client for all webhooks: a transport per send would leak its idle connections.
+var guardedClient = newClient(isBlockedIP)
+
 // Send dispatches the JSON payload to callbackURL asynchronously.
 // 8 retries max with full-jitter exponential backoff (cap 5 min). 30s timeout per request.
 // ctx should be context.WithoutCancel(jobCtx) so retries survive job cancellation but
@@ -28,7 +36,7 @@ func Send(ctx context.Context, callbackURL string, payload []byte) {
 		slog.Warn("webhook: rejected callback URL", "url", callbackURL, "error", err)
 		return
 	}
-	go send(ctx, callbackURL, payload)
+	go send(ctx, guardedClient, callbackURL, payload)
 }
 
 // validateURL blocks non-HTTPS schemes and private/internal IP ranges.
@@ -61,8 +69,32 @@ func validateURL(rawURL string) error {
 	return nil
 }
 
+// blockedPrefixes lists internal or special-purpose ranges the net.IP helpers miss.
+var blockedPrefixes = []netip.Prefix{
+	netip.MustParsePrefix("100.64.0.0/10"), // CGNAT, hosts some cloud metadata services
+	netip.MustParsePrefix("192.0.0.0/24"),  // IETF protocol assignments
+	netip.MustParsePrefix("198.18.0.0/15"), // benchmarking
+	netip.MustParsePrefix("240.0.0.0/4"),   // reserved, includes broadcast
+	netip.MustParsePrefix("64:ff9b::/96"),  // NAT64, embeds an IPv4 address
+	netip.MustParsePrefix("2002::/16"),     // 6to4, embeds an IPv4 address
+	netip.MustParsePrefix("::/96"),         // IPv4-compatible, embeds an IPv4 address
+}
+
 func isBlockedIP(ip net.IP) bool {
-	return ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified()
+	if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsMulticast() || ip.IsUnspecified() {
+		return true
+	}
+	addr, ok := netip.AddrFromSlice(ip)
+	if !ok {
+		return true
+	}
+	addr = addr.Unmap()
+	for _, prefix := range blockedPrefixes {
+		if prefix.Contains(addr) {
+			return true
+		}
+	}
+	return false
 }
 
 // newClient checks the IP at connect time, so DNS rebinding between validateURL
@@ -84,6 +116,8 @@ func newClient(blocked func(net.IP) bool) *http.Client {
 	}
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.DialContext = dialer.DialContext
+	// Through a proxy the dial check would only see the proxy address.
+	transport.Proxy = nil
 	return &http.Client{
 		Timeout:       30 * time.Second,
 		Transport:     transport,
@@ -91,15 +125,17 @@ func newClient(blocked func(net.IP) bool) *http.Client {
 	}
 }
 
-func send(ctx context.Context, callbackURL string, payload []byte) {
-	client := newClient(isBlockedIP)
-
+func send(ctx context.Context, client *http.Client, callbackURL string, payload []byte) {
 	for attempt := 1; attempt <= retryAttempts; attempt++ {
 		if ctx.Err() != nil {
 			return
 		}
 		err := post(ctx, client, callbackURL, payload)
 		if err == nil {
+			return
+		}
+		if errors.Is(err, errRedirect) {
+			slog.Error("webhook: giving up", "url", callbackURL, "error", err)
 			return
 		}
 		slog.Warn("webhook attempt failed", "attempt", attempt, "url", callbackURL, "error", err)
@@ -133,6 +169,9 @@ func post(ctx context.Context, client *http.Client, callbackURL string, payload 
 	}
 	defer resp.Body.Close()
 
+	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		return fmt.Errorf("%w: status %d", errRedirect, resp.StatusCode)
+	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return fmt.Errorf("non-2xx status: %d", resp.StatusCode)
 	}
