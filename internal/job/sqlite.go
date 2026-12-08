@@ -15,6 +15,9 @@ type SQLiteStore struct {
 	db *sql.DB
 }
 
+// busyTimeoutMS is how long SQLite retries a locked database before SQLITE_BUSY.
+const busyTimeoutMS = 10000
+
 // NewSQLiteStore opens (or creates) the SQLite database at dbPath and runs migrations.
 func NewSQLiteStore(dbPath string) (*SQLiteStore, error) {
 	// busy_timeout is per connection: a PRAGMA run once would only cover one pooled connection.
@@ -22,7 +25,7 @@ func NewSQLiteStore(dbPath string) (*SQLiteStore, error) {
 	if strings.Contains(dbPath, "?") {
 		sep = "&"
 	}
-	db, err := sql.Open("sqlite", dbPath+sep+"_pragma=busy_timeout(10000)")
+	db, err := sql.Open("sqlite", fmt.Sprintf("%s%s_pragma=busy_timeout(%d)", dbPath, sep, busyTimeoutMS))
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite db: %w", err)
 	}
