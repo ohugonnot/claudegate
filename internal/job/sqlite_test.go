@@ -3,6 +3,9 @@ package job
 import (
 	"context"
 	"errors"
+	"fmt"
+	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 )
@@ -470,5 +473,33 @@ func TestMarkProcessing_UnknownJob_Refused(t *testing.T) {
 
 	if err := store.MarkProcessing(context.Background(), "missing"); !errors.Is(err, ErrJobNotQueued) {
 		t.Fatalf("MarkProcessing error = %v, want ErrJobNotQueued", err)
+	}
+}
+
+func TestCreate_ConcurrentBurst_NoBusyError(t *testing.T) {
+	t.Parallel()
+	store, err := NewSQLiteStore(filepath.Join(t.TempDir(), "burst.db"))
+	if err != nil {
+		t.Fatalf("NewSQLiteStore: %v", err)
+	}
+	t.Cleanup(func() { store.db.Close() })
+
+	const writers = 60
+	errs := make(chan error, writers)
+	var wg sync.WaitGroup
+	for i := range writers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			errs <- store.Create(context.Background(), makeJob(fmt.Sprintf("burst-%d", i), "p", "haiku"))
+		}()
+	}
+	wg.Wait()
+	close(errs)
+
+	for err := range errs {
+		if err != nil {
+			t.Errorf("Create under concurrent load: %v", err)
+		}
 	}
 }
