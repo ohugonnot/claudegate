@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"syscall"
 	"time"
 )
 
@@ -52,7 +53,7 @@ func validateURL(rawURL string) error {
 		if ip == nil {
 			continue
 		}
-		if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() {
+		if isBlockedIP(ip) {
 			return fmt.Errorf("private/internal IP blocked: %s", ipStr)
 		}
 	}
@@ -60,8 +61,38 @@ func validateURL(rawURL string) error {
 	return nil
 }
 
+func isBlockedIP(ip net.IP) bool {
+	return ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified()
+}
+
+// newClient checks the IP at connect time, so DNS rebinding between validateURL
+// and the request cannot reach an internal host, and never follows redirects,
+// which could point to one.
+func newClient(blocked func(net.IP) bool) *http.Client {
+	dialer := &net.Dialer{
+		Timeout: 10 * time.Second,
+		Control: func(_, address string, _ syscall.RawConn) error {
+			host, _, err := net.SplitHostPort(address)
+			if err != nil {
+				return fmt.Errorf("parse dial address: %w", err)
+			}
+			if ip := net.ParseIP(host); ip == nil || blocked(ip) {
+				return fmt.Errorf("private/internal IP blocked: %s", host)
+			}
+			return nil
+		},
+	}
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.DialContext = dialer.DialContext
+	return &http.Client{
+		Timeout:       30 * time.Second,
+		Transport:     transport,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+}
+
 func send(ctx context.Context, callbackURL string, payload []byte) {
-	client := &http.Client{Timeout: 30 * time.Second}
+	client := newClient(isBlockedIP)
 
 	for attempt := 1; attempt <= retryAttempts; attempt++ {
 		if ctx.Err() != nil {
