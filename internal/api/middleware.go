@@ -86,6 +86,11 @@ func (sw *statusResponseWriter) Flush() {
 	}
 }
 
+// Unwrap lets http.ResponseController reach the connection, e.g. to set write deadlines.
+func (sw *statusResponseWriter) Unwrap() http.ResponseWriter {
+	return sw.ResponseWriter
+}
+
 // CORS returns a Middleware that sets CORS headers based on allowed origins.
 // An empty slice disables CORS. A single "*" allows all origins.
 func CORS(allowedOrigins []string) Middleware {
