@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -113,6 +114,36 @@ func TestRun_LargeOutput_HandledGracefully(t *testing.T) {
 	}
 	if len(cw.chunks) != 100 {
 		t.Errorf("chunks = %d, want 100", len(cw.chunks))
+	}
+}
+
+func TestRun_PromptStartingWithDash_PassedAfterDoubleDash(t *testing.T) {
+	t.Parallel()
+	for _, prompt := range []string{"--version", "- list"} {
+		t.Run(prompt, func(t *testing.T) {
+			dir := t.TempDir()
+			argvFile := filepath.Join(dir, "argv")
+			script := filepath.Join(dir, "fake-claude.sh")
+			body := "#!/bin/bash\nprintf '%s\\n' \"$@\" > " + argvFile + "\n" +
+				`echo '{"type":"result","result":"ok"}'` + "\n"
+			if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+				t.Fatalf("WriteFile: %v", err)
+			}
+
+			if _, err := Run(context.Background(), script, "haiku", prompt, "sys", nil); err != nil {
+				t.Fatalf("Run: %v", err)
+			}
+
+			raw, err := os.ReadFile(argvFile)
+			if err != nil {
+				t.Fatalf("ReadFile: %v", err)
+			}
+			argv := strings.Split(strings.TrimSuffix(string(raw), "\n"), "\n")
+			sep := slices.Index(argv, "--")
+			if sep < 0 || sep != len(argv)-2 || argv[len(argv)-1] != prompt {
+				t.Errorf("argv = %q, want prompt %q as last arg right after \"--\"", argv, prompt)
+			}
+		})
 	}
 }
 
