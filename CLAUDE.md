@@ -65,7 +65,7 @@ Required for daemon/non-interactive mode. The flag does NOT work when running as
 
 **5. SQLite WAL mode and busy_timeout**
 
-Enabled at startup with `PRAGMA journal_mode=WAL` followed by `PRAGMA busy_timeout = 10000`. WAL avoids full-file write locks under concurrent reads. `busy_timeout` prevents `SQLITE_BUSY` errors under concurrent worker writes — SQLite will retry for up to 10s instead of returning immediately. Do not remove either pragma.
+WAL is enabled at startup with `PRAGMA journal_mode=WAL` (stored in the file). `busy_timeout` is set per connection through the DSN (`_pragma=busy_timeout(10000)`): a `PRAGMA busy_timeout` run with `db.Exec` reaches only one pooled connection, and the others then fail at once with `SQLITE_BUSY` under bursts. WAL avoids full-file write locks under concurrent reads; `busy_timeout` makes SQLite retry for up to 10 s. Do not remove either.
 
 **6. Crash recovery**
 

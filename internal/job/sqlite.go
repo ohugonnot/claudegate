@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"strings"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -14,9 +15,17 @@ type SQLiteStore struct {
 	db *sql.DB
 }
 
+// busyTimeoutMS is how long SQLite retries a locked database before SQLITE_BUSY.
+const busyTimeoutMS = 10000
+
 // NewSQLiteStore opens (or creates) the SQLite database at dbPath and runs migrations.
 func NewSQLiteStore(dbPath string) (*SQLiteStore, error) {
-	db, err := sql.Open("sqlite", dbPath)
+	// busy_timeout is per connection: a PRAGMA run once would only cover one pooled connection.
+	sep := "?"
+	if strings.Contains(dbPath, "?") {
+		sep = "&"
+	}
+	db, err := sql.Open("sqlite", fmt.Sprintf("%s%s_pragma=busy_timeout(%d)", dbPath, sep, busyTimeoutMS))
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite db: %w", err)
 	}
@@ -25,12 +34,6 @@ func NewSQLiteStore(dbPath string) (*SQLiteStore, error) {
 	if _, err = db.Exec("PRAGMA journal_mode=WAL"); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("enable WAL mode: %w", err)
-	}
-
-	// Avoid SQLITE_BUSY errors under concurrent reads and writes.
-	if _, err = db.Exec("PRAGMA busy_timeout = 10000"); err != nil {
-		db.Close()
-		return nil, fmt.Errorf("set busy_timeout: %w", err)
 	}
 
 	s := &SQLiteStore{db: db}
