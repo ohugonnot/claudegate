@@ -24,6 +24,9 @@ const (
 // errRedirect marks a 3xx answer: redirects are never followed, so retrying is pointless.
 var errRedirect = errors.New("redirect refused")
 
+// errBlockedIP marks a dial refused by the IP check: the host will not become public on retry.
+var errBlockedIP = errors.New("private/internal IP blocked")
+
 // One client for all webhooks: a transport per send would leak its idle connections.
 var guardedClient = newClient(isBlockedIP)
 
@@ -71,13 +74,14 @@ func validateURL(rawURL string) error {
 
 // blockedPrefixes lists internal or special-purpose ranges the net.IP helpers miss.
 var blockedPrefixes = []netip.Prefix{
-	netip.MustParsePrefix("100.64.0.0/10"), // CGNAT, hosts some cloud metadata services
-	netip.MustParsePrefix("192.0.0.0/24"),  // IETF protocol assignments
-	netip.MustParsePrefix("198.18.0.0/15"), // benchmarking
-	netip.MustParsePrefix("240.0.0.0/4"),   // reserved, includes broadcast
-	netip.MustParsePrefix("64:ff9b::/96"),  // NAT64, embeds an IPv4 address
-	netip.MustParsePrefix("2002::/16"),     // 6to4, embeds an IPv4 address
-	netip.MustParsePrefix("::/96"),         // IPv4-compatible, embeds an IPv4 address
+	netip.MustParsePrefix("100.64.0.0/10"),  // CGNAT, hosts some cloud metadata services
+	netip.MustParsePrefix("192.0.0.0/24"),   // IETF protocol assignments
+	netip.MustParsePrefix("198.18.0.0/15"),  // benchmarking
+	netip.MustParsePrefix("240.0.0.0/4"),    // reserved, includes broadcast
+	netip.MustParsePrefix("64:ff9b::/96"),   // NAT64, embeds an IPv4 address
+	netip.MustParsePrefix("64:ff9b:1::/48"), // local-use NAT64 (RFC 8215), embeds an IPv4 address
+	netip.MustParsePrefix("2002::/16"),      // 6to4, embeds an IPv4 address
+	netip.MustParsePrefix("::/96"),          // IPv4-compatible, embeds an IPv4 address
 }
 
 func isBlockedIP(ip net.IP) bool {
@@ -109,7 +113,7 @@ func newClient(blocked func(net.IP) bool) *http.Client {
 				return fmt.Errorf("parse dial address: %w", err)
 			}
 			if ip := net.ParseIP(host); ip == nil || blocked(ip) {
-				return fmt.Errorf("private/internal IP blocked: %s", host)
+				return fmt.Errorf("%w: %s", errBlockedIP, host)
 			}
 			return nil
 		},
@@ -134,7 +138,7 @@ func send(ctx context.Context, client *http.Client, callbackURL string, payload 
 		if err == nil {
 			return
 		}
-		if errors.Is(err, errRedirect) {
+		if errors.Is(err, errRedirect) || errors.Is(err, errBlockedIP) {
 			slog.Error("webhook: giving up", "url", callbackURL, "error", err)
 			return
 		}
