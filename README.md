@@ -22,7 +22,7 @@ HTTP gateway that wraps Claude Code CLI as a REST API with an async job queue.
 - Multi-model support: haiku, sonnet, opus
 - SQLite-backed job persistence with crash recovery
 - API key authentication with constant-time comparison
-- SSRF protection on webhook callback URLs
+- SSRF protection on webhook callback URLs: redirects are refused, the IP is checked at connect time, and `HTTP_PROXY`/`HTTPS_PROXY` are ignored for webhooks
 - Optional system prompt and metadata per job
 - Single static binary (pure Go, no CGO) with embedded frontend
 

@@ -122,6 +122,8 @@ func TestIsBlockedIP(t *testing.T) {
 		{"reserved 240/4 → blocked", "240.0.0.1", true},
 		{"broadcast → blocked", "255.255.255.255", true},
 		{"NAT64 of loopback → blocked", "64:ff9b::7f00:1", true},
+		{"local-use NAT64 of loopback → blocked", "64:ff9b:1::7f00:1", true},
+		{"local-use NAT64 last → blocked", "64:ff9b:1:ffff:ffff:ffff:ffff:ffff", true},
 		{"NAT64 of metadata → blocked", "64:ff9b::a9fe:a9fe", true},
 		{"6to4 of loopback → blocked", "2002:7f00:1::1", true},
 		{"IPv4-compatible loopback → blocked", "::7f00:1", true},
@@ -228,5 +230,31 @@ func TestSend_ServerError_Retried(t *testing.T) {
 
 	if hits.Load() != 2 {
 		t.Errorf("target received %d requests, want 2 (one failure, one retry)", hits.Load())
+	}
+}
+
+func TestSend_BlockedIP_NotRetried(t *testing.T) {
+	t.Parallel()
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { hits.Add(1) }))
+	defer srv.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	gaveUp := make(chan struct{})
+	go func() {
+		defer close(gaveUp)
+		send(ctx, newClient(isBlockedIP), srv.URL, []byte(`{}`))
+	}()
+
+	// A retrying send sleeps up to 2 s after the first attempt, then keeps going.
+	const bound = time.Second
+	select {
+	case <-gaveUp:
+	case <-time.After(bound):
+		t.Fatalf("send still retrying %v after a blocked IP", bound)
+	}
+	if hits.Load() != 0 {
+		t.Errorf("target received %d requests, want 0", hits.Load())
 	}
 }
