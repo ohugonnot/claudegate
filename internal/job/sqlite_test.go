@@ -2,6 +2,7 @@ package job
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 )
@@ -347,5 +348,127 @@ func TestResetProcessing(t *testing.T) {
 	}
 	if got1.Status != StatusQueued {
 		t.Errorf("j1 Status = %q, want %q", got1.Status, StatusQueued)
+	}
+}
+
+func TestUpdateStatus_TerminalJob_Unchanged(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name        string
+		terminal    Status
+		terminalErr string
+		laterStatus Status
+		laterResult string
+		wantResult  string
+	}{
+		{"cancelled → completed ignored", StatusCancelled, "job cancelled by user", StatusCompleted, "late result", ""},
+		{"completed → cancelled ignored", StatusCompleted, "", StatusCancelled, "", "first result"},
+		{"failed → completed ignored", StatusFailed, "boom", StatusCompleted, "late result", ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := context.Background()
+			store := newTestStore(t)
+			if err := store.Create(ctx, makeJob("job-t", "p", "sonnet")); err != nil {
+				t.Fatalf("Create: %v", err)
+			}
+			firstResult := ""
+			if tt.terminal == StatusCompleted {
+				firstResult = "first result"
+			}
+			if err := store.UpdateStatus(ctx, "job-t", tt.terminal, firstResult, tt.terminalErr); err != nil {
+				t.Fatalf("first UpdateStatus: %v", err)
+			}
+			before, err := store.Get(ctx, "job-t")
+			if err != nil {
+				t.Fatalf("Get: %v", err)
+			}
+
+			if err := store.UpdateStatus(ctx, "job-t", tt.laterStatus, tt.laterResult, ""); !errors.Is(err, ErrAlreadyTerminal) {
+				t.Fatalf("second UpdateStatus error = %v, want ErrAlreadyTerminal", err)
+			}
+
+			got, err := store.Get(ctx, "job-t")
+			if err != nil {
+				t.Fatalf("Get: %v", err)
+			}
+			if got.Status != tt.terminal || got.Result != tt.wantResult || got.Error != tt.terminalErr {
+				t.Errorf("job = {%q, %q, %q}, want {%q, %q, %q}",
+					got.Status, got.Result, got.Error, tt.terminal, tt.wantResult, tt.terminalErr)
+			}
+			if !got.CompletedAt.Equal(*before.CompletedAt) {
+				t.Errorf("CompletedAt changed from %v to %v", before.CompletedAt, got.CompletedAt)
+			}
+		})
+	}
+}
+
+func TestUpdateStatus_UnknownJob_NoError(t *testing.T) {
+	t.Parallel()
+	store := newTestStore(t)
+
+	if err := store.UpdateStatus(context.Background(), "missing", StatusCompleted, "result", ""); err != nil {
+		t.Fatalf("UpdateStatus error = %v, want nil", err)
+	}
+}
+
+func TestMarkProcessing_NotQueued_Refused(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name    string
+		prepare func(ctx context.Context, store *SQLiteStore) error
+		want    Status
+	}{
+		{"cancelled → stays cancelled", func(ctx context.Context, store *SQLiteStore) error {
+			return store.UpdateStatus(ctx, "job-m", StatusCancelled, "", "job cancelled by user")
+		}, StatusCancelled},
+		{"completed → stays completed", func(ctx context.Context, store *SQLiteStore) error {
+			return store.UpdateStatus(ctx, "job-m", StatusCompleted, "done", "")
+		}, StatusCompleted},
+		{"processing → not started twice", func(ctx context.Context, store *SQLiteStore) error {
+			return store.MarkProcessing(ctx, "job-m")
+		}, StatusProcessing},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := context.Background()
+			store := newTestStore(t)
+			if err := store.Create(ctx, makeJob("job-m", "p", "sonnet")); err != nil {
+				t.Fatalf("Create: %v", err)
+			}
+			if err := tt.prepare(ctx, store); err != nil {
+				t.Fatalf("prepare: %v", err)
+			}
+			before, err := store.Get(ctx, "job-m")
+			if err != nil {
+				t.Fatalf("Get: %v", err)
+			}
+
+			if err := store.MarkProcessing(ctx, "job-m"); !errors.Is(err, ErrJobNotQueued) {
+				t.Fatalf("MarkProcessing error = %v, want ErrJobNotQueued", err)
+			}
+
+			got, err := store.Get(ctx, "job-m")
+			if err != nil {
+				t.Fatalf("Get: %v", err)
+			}
+			if got.Status != tt.want {
+				t.Errorf("Status = %q, want %q", got.Status, tt.want)
+			}
+			if (got.StartedAt == nil) != (before.StartedAt == nil) || (got.StartedAt != nil && !got.StartedAt.Equal(*before.StartedAt)) {
+				t.Errorf("StartedAt changed from %v to %v", before.StartedAt, got.StartedAt)
+			}
+		})
+	}
+}
+
+func TestMarkProcessing_UnknownJob_Refused(t *testing.T) {
+	t.Parallel()
+	store := newTestStore(t)
+
+	if err := store.MarkProcessing(context.Background(), "missing"); !errors.Is(err, ErrJobNotQueued) {
+		t.Fatalf("MarkProcessing error = %v, want ErrJobNotQueued", err)
 	}
 }

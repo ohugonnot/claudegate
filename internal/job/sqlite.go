@@ -131,6 +131,9 @@ func (s *SQLiteStore) Get(ctx context.Context, id string) (*Job, error) {
 	return j, nil
 }
 
+// UpdateStatus leaves a job that is already terminal untouched and returns
+// ErrAlreadyTerminal, so a cancel racing a completion cannot overwrite the first
+// final state. An unknown id is not an error.
 func (s *SQLiteStore) UpdateStatus(ctx context.Context, id string, status Status, result, errMsg string) error {
 	now := time.Now().UTC()
 
@@ -139,23 +142,47 @@ func (s *SQLiteStore) UpdateStatus(ctx context.Context, id string, status Status
 		completedAt = now
 	}
 
-	_, err := s.db.ExecContext(ctx, `
+	updated, err := s.db.ExecContext(ctx, `
 		UPDATE jobs SET status = ?, result = ?, error = ?, completed_at = ?
-		WHERE id = ?
-	`, status, result, errMsg, completedAt, id)
+		WHERE id = ? AND status NOT IN (?, ?, ?)
+	`, status, result, errMsg, completedAt, id, StatusCompleted, StatusFailed, StatusCancelled)
 	if err != nil {
 		return fmt.Errorf("update status for job %s: %w", id, err)
+	}
+	changed, err := updated.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("update status for job %s: %w", id, err)
+	}
+	if changed > 0 {
+		return nil
+	}
+
+	var exists bool
+	if err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM jobs WHERE id = ?)`, id).Scan(&exists); err != nil {
+		return fmt.Errorf("update status for job %s: %w", id, err)
+	}
+	if exists {
+		return ErrAlreadyTerminal
 	}
 	return nil
 }
 
+// MarkProcessing only starts a queued job and returns ErrJobNotQueued otherwise,
+// so a cancel landing just before the worker picks the job up is not overwritten.
 func (s *SQLiteStore) MarkProcessing(ctx context.Context, id string) error {
 	now := time.Now().UTC()
-	_, err := s.db.ExecContext(ctx, `
-		UPDATE jobs SET status = ?, started_at = ? WHERE id = ?
-	`, StatusProcessing, now, id)
+	updated, err := s.db.ExecContext(ctx, `
+		UPDATE jobs SET status = ?, started_at = ? WHERE id = ? AND status = ?
+	`, StatusProcessing, now, id, StatusQueued)
 	if err != nil {
 		return fmt.Errorf("mark processing for job %s: %w", id, err)
+	}
+	changed, err := updated.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("mark processing for job %s: %w", id, err)
+	}
+	if changed == 0 {
+		return ErrJobNotQueued
 	}
 	return nil
 }

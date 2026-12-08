@@ -181,7 +181,12 @@ func (q *Queue) processJob(ctx context.Context, jobID string) {
 		return
 	}
 
-	if err := q.store.MarkProcessing(ctx, jobID); err != nil {
+	err = q.store.MarkProcessing(ctx, jobID)
+	if errors.Is(err, job.ErrJobNotQueued) {
+		slog.Info("worker: job no longer queued, skipping", "job_id", jobID)
+		return
+	}
+	if err != nil {
 		slog.Error("worker: mark processing", "job_id", jobID, "error", err)
 		return
 	}
@@ -248,7 +253,17 @@ func (q *Queue) processJob(ctx context.Context, jobID string) {
 }
 
 func (q *Queue) finalizeJob(ctx context.Context, jobID string, status job.Status, result, errMsg, callbackURL string) {
-	if err := q.store.UpdateStatus(ctx, jobID, status, result, errMsg); err != nil {
+	err := q.store.UpdateStatus(ctx, jobID, status, result, errMsg)
+	switch {
+	case errors.Is(err, job.ErrAlreadyTerminal):
+		// Another final state won the race: subscribers and the webhook must get that one.
+		stored, getErr := q.store.Get(ctx, jobID)
+		if getErr != nil {
+			slog.Error("worker: reload finished job", "job_id", jobID, "error", getErr)
+			break
+		}
+		status, result, errMsg = stored.Status, stored.Result, stored.Error
+	case err != nil:
 		slog.Error("worker: update status", "job_id", jobID, "error", err)
 	}
 
