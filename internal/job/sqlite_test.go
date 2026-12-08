@@ -349,3 +349,56 @@ func TestResetProcessing(t *testing.T) {
 		t.Errorf("j1 Status = %q, want %q", got1.Status, StatusQueued)
 	}
 }
+
+func TestUpdateStatus_TerminalJob_Unchanged(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name        string
+		terminal    Status
+		terminalErr string
+		laterStatus Status
+		laterResult string
+		wantResult  string
+	}{
+		{"cancelled → completed ignored", StatusCancelled, "job cancelled by user", StatusCompleted, "late result", ""},
+		{"completed → cancelled ignored", StatusCompleted, "", StatusCancelled, "", "first result"},
+		{"failed → completed ignored", StatusFailed, "boom", StatusCompleted, "late result", ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := context.Background()
+			store := newTestStore(t)
+			if err := store.Create(ctx, makeJob("job-t", "p", "sonnet")); err != nil {
+				t.Fatalf("Create: %v", err)
+			}
+			firstResult := ""
+			if tt.terminal == StatusCompleted {
+				firstResult = "first result"
+			}
+			if err := store.UpdateStatus(ctx, "job-t", tt.terminal, firstResult, tt.terminalErr); err != nil {
+				t.Fatalf("first UpdateStatus: %v", err)
+			}
+			before, err := store.Get(ctx, "job-t")
+			if err != nil {
+				t.Fatalf("Get: %v", err)
+			}
+
+			if err := store.UpdateStatus(ctx, "job-t", tt.laterStatus, tt.laterResult, ""); err != nil {
+				t.Fatalf("second UpdateStatus: %v", err)
+			}
+
+			got, err := store.Get(ctx, "job-t")
+			if err != nil {
+				t.Fatalf("Get: %v", err)
+			}
+			if got.Status != tt.terminal || got.Result != tt.wantResult || got.Error != tt.terminalErr {
+				t.Errorf("job = {%q, %q, %q}, want {%q, %q, %q}",
+					got.Status, got.Result, got.Error, tt.terminal, tt.wantResult, tt.terminalErr)
+			}
+			if !got.CompletedAt.Equal(*before.CompletedAt) {
+				t.Errorf("CompletedAt changed from %v to %v", before.CompletedAt, got.CompletedAt)
+			}
+		})
+	}
+}

@@ -131,6 +131,8 @@ func (s *SQLiteStore) Get(ctx context.Context, id string) (*Job, error) {
 	return j, nil
 }
 
+// UpdateStatus leaves a job that is already terminal untouched, so a cancel
+// racing a completion cannot overwrite the first final state.
 func (s *SQLiteStore) UpdateStatus(ctx context.Context, id string, status Status, result, errMsg string) error {
 	now := time.Now().UTC()
 
@@ -141,8 +143,8 @@ func (s *SQLiteStore) UpdateStatus(ctx context.Context, id string, status Status
 
 	_, err := s.db.ExecContext(ctx, `
 		UPDATE jobs SET status = ?, result = ?, error = ?, completed_at = ?
-		WHERE id = ?
-	`, status, result, errMsg, completedAt, id)
+		WHERE id = ? AND status NOT IN (?, ?, ?)
+	`, status, result, errMsg, completedAt, id, StatusCompleted, StatusFailed, StatusCancelled)
 	if err != nil {
 		return fmt.Errorf("update status for job %s: %w", id, err)
 	}
