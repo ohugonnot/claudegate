@@ -10,11 +10,20 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"time"
 )
 
 // maxOutputBytes caps the total stdout read from the Claude CLI per job (10 MB).
 // Prevents a runaway/verbose LLM response from filling RAM.
 const maxOutputBytes = 10 * 1024 * 1024
+
+// initialLineBuffer is the scanner's starting buffer; it grows up to maxOutputBytes
+// because a single stream-json line (a long result) can exceed bufio's 64 KB default.
+const initialLineBuffer = 64 * 1024
+
+// killWaitDelay bounds how long Wait blocks on stdout after the CLI is killed,
+// so grandchildren holding the pipe cannot hang a cancelled job.
+const killWaitDelay = 2 * time.Second
 
 // ChunkWriter receives text chunks as they stream from the CLI.
 type ChunkWriter interface {
@@ -35,8 +44,12 @@ func Run(ctx context.Context, claudePath, model, prompt, systemPrompt string, w 
 	}
 	args = append(args, prompt)
 
-	cmd := exec.CommandContext(ctx, claudePath, args...)
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	cmd := exec.CommandContext(runCtx, claudePath, args...)
 	cmd.Env = filteredEnv()
+	cmd.WaitDelay = killWaitDelay
 
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
@@ -52,6 +65,7 @@ func Run(ctx context.Context, claudePath, model, prompt, systemPrompt string, w 
 
 	var finalResult string
 	scanner := bufio.NewScanner(io.LimitReader(stdout, maxOutputBytes))
+	scanner.Buffer(make([]byte, 0, initialLineBuffer), maxOutputBytes)
 	for scanner.Scan() {
 		line := scanner.Bytes()
 		if len(line) == 0 {
@@ -68,6 +82,13 @@ func Run(ctx context.Context, claudePath, model, prompt, systemPrompt string, w 
 		if text != "" && w != nil {
 			w.WriteChunk(text)
 		}
+	}
+
+	if err := scanner.Err(); err != nil {
+		// Stop the CLI: with nobody reading, it would block on a full pipe.
+		cancel()
+		_ = cmd.Wait()
+		return "", fmt.Errorf("read claude output: %w", err)
 	}
 
 	if err := cmd.Wait(); err != nil {

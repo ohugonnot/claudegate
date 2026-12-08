@@ -7,6 +7,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 )
 
 // mockClaudePath returns the absolute path to the mock-claude.sh script
@@ -111,5 +112,49 @@ func TestRun_LargeOutput_HandledGracefully(t *testing.T) {
 	}
 	if len(cw.chunks) != 100 {
 		t.Errorf("chunks = %d, want 100", len(cw.chunks))
+	}
+}
+
+func writeScript(t *testing.T, body string) string {
+	t.Helper()
+	script := filepath.Join(t.TempDir(), "fake-claude.sh")
+	if err := os.WriteFile(script, []byte("#!/bin/bash\n"+body), 0o755); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	return script
+}
+
+func TestRun_LongResultLine_ReturnsFullResult(t *testing.T) {
+	t.Parallel()
+	const resultSize = 200 * 1024
+	script := writeScript(t, `printf '{"type":"result","result":"'
+head -c 204800 /dev/zero | tr '\0' a
+printf '"}\n'
+`)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	result, err := Run(ctx, script, "haiku", "hello", "", nil)
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if len(result) != resultSize {
+		t.Errorf("len(result) = %d, want %d", len(result), resultSize)
+	}
+}
+
+func TestRun_LineOverLimit_ReturnsError(t *testing.T) {
+	t.Parallel()
+	script := writeScript(t, `head -c 11534336 /dev/zero | tr '\0' a
+`)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	_, err := Run(ctx, script, "haiku", "hello", "", nil)
+	if err == nil {
+		t.Fatal("expected an error for a line over the output limit")
+	}
+	if ctx.Err() != nil {
+		t.Fatalf("Run hung until the deadline: %v", err)
 	}
 }
