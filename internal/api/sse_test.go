@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -114,7 +115,7 @@ func newMemoryStore(t *testing.T) *job.SQLiteStore {
 }
 
 // productionChain wires the handler behind the same middleware chain as cmd/claudegate.
-func productionChain(t *testing.T, store *job.SQLiteStore) http.Handler {
+func productionChain(t *testing.T, store job.Store) http.Handler {
 	t.Helper()
 	cfg := testConfig()
 	mux := http.NewServeMux()
@@ -126,4 +127,70 @@ func productionChain(t *testing.T, store *job.SQLiteStore) http.Handler {
 		Auth(cfg.APIKeys),
 		RateLimit(cfg.RateLimit),
 	)
+}
+
+// firstGetHoldingStore returns the job as read by the first Get, then blocks that call
+// until release is closed, so a test can act between the read and the subscription.
+type firstGetHoldingStore struct {
+	job.Store
+	held    atomic.Bool
+	read    chan struct{}
+	release chan struct{}
+}
+
+func (s *firstGetHoldingStore) Get(ctx context.Context, id string) (*job.Job, error) {
+	j, err := s.Store.Get(ctx, id)
+	if s.held.CompareAndSwap(false, true) {
+		close(s.read)
+		<-s.release
+	}
+	return j, err
+}
+
+// A cancel landing between the stream's read of the job and its subscription has no
+// subscriber to notify: the stream must still end with the cancelled result.
+func TestStreamSSE_CancelBetweenReadAndSubscribe_SendsResult(t *testing.T) {
+	t.Parallel()
+	memory := newMemoryStore(t)
+	queuedJob := &job.Job{ID: "racy", Prompt: "p", Model: "haiku", Status: job.StatusQueued, CreatedAt: time.Now()}
+	if err := memory.Create(context.Background(), queuedJob); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	store := &firstGetHoldingStore{Store: memory, read: make(chan struct{}), release: make(chan struct{})}
+	srv := httptest.NewServer(productionChain(t, store))
+	defer srv.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL+"/api/v1/jobs/racy/sse", nil)
+	if err != nil {
+		t.Fatalf("NewRequest: %v", err)
+	}
+	req.Header.Set("X-API-Key", apiKey())
+	streamed := make(chan *http.Response, 1)
+	go func() {
+		resp, _ := http.DefaultClient.Do(req)
+		streamed <- resp
+	}()
+
+	<-store.read
+	cancelResp := doRequest(t, srv, http.MethodPost, "/api/v1/jobs/racy/cancel", nil, true)
+	cancelResp.Body.Close()
+	if cancelResp.StatusCode != http.StatusOK {
+		t.Fatalf("cancel status = %d, want 200", cancelResp.StatusCode)
+	}
+	close(store.release)
+
+	resp := <-streamed
+	if resp == nil {
+		t.Fatal("no SSE response before the deadline")
+	}
+	defer resp.Body.Close()
+	scanner := bufio.NewScanner(resp.Body)
+	for scanner.Scan() {
+		if scanner.Text() == "event: result" {
+			return
+		}
+	}
+	t.Fatalf("stream ended without a result event after the cancel: %v", scanner.Err())
 }

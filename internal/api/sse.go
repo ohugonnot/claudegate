@@ -54,6 +54,17 @@ func (h *Handler) StreamSSE(w http.ResponseWriter, r *http.Request) {
 	ch := h.queue.Subscribe(id)
 	defer h.queue.Unsubscribe(id, ch)
 
+	// A cancel or completion between the first read and the subscription had no subscriber to notify.
+	j, err = h.store.Get(r.Context(), id)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to get job")
+		return
+	}
+	if j.Status.IsTerminal() {
+		_ = stream.writeEvent("result", j) // the stream ends here either way
+		return
+	}
+
 	// Send the current status so the client has an initial state.
 	if err := stream.writeEvent("status", j); err != nil {
 		return
