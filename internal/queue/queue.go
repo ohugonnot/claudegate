@@ -47,7 +47,9 @@ func New(cfg *config.Config, store job.Store) *Queue {
 	}
 }
 
-// Cancel cancels a running job by its ID. Returns true if the job was found and cancelled.
+// Cancel stops a running job by its ID and returns true if it was running.
+// Otherwise the job was still queued: its subscribers get the terminal result now,
+// since the worker only skips it later. The caller has already stored the cancel.
 func (q *Queue) Cancel(jobID string) bool {
 	q.mu.Lock()
 	cancel, ok := q.cancels[jobID]
@@ -56,6 +58,7 @@ func (q *Queue) Cancel(jobID string) bool {
 		cancel()
 		return true
 	}
+	q.publishCancelled(jobID)
 	return false
 }
 
@@ -178,12 +181,17 @@ func (q *Queue) processJob(ctx context.Context, jobID string) {
 	}
 	if j.Status == job.StatusCancelled {
 		slog.Info("worker: job already cancelled, skipping", "job_id", jobID)
+		q.publishCancelled(jobID)
 		return
 	}
 
 	err = q.store.MarkProcessing(ctx, jobID)
 	if errors.Is(err, job.ErrJobNotQueued) {
 		slog.Info("worker: job no longer queued, skipping", "job_id", jobID)
+		// Only a cancel is announced here: another run may own the job otherwise.
+		if latest, getErr := q.store.Get(ctx, jobID); getErr == nil && latest.Status == job.StatusCancelled {
+			q.publishCancelled(jobID)
+		}
 		return
 	}
 	if err != nil {
@@ -213,6 +221,11 @@ func (q *Queue) processJob(ctx context.Context, jobID string) {
 		delete(q.cancels, jobID)
 		q.mu.Unlock()
 	}()
+
+	// A cancel stored between MarkProcessing and the registration above found no cancel func.
+	if latest, err := q.store.Get(ctx, jobID); err == nil && latest.Status == job.StatusCancelled {
+		jobCancel()
+	}
 
 	cw := &chunkWriter{q: q, jobID: jobID}
 
@@ -283,6 +296,17 @@ func (q *Queue) finalizeJob(ctx context.Context, jobID string, status job.Status
 		})
 		webhook.Send(context.WithoutCancel(ctx), callbackURL, payload)
 	}
+}
+
+// publishCancelled sends the cancel result to subscribers and closes them.
+// notifyAndClose drops the subscribers, so a second call is a no-op.
+func (q *Queue) publishCancelled(jobID string) {
+	data, _ := json.Marshal(map[string]string{
+		"status": string(job.StatusCancelled),
+		"result": "",
+		"error":  "job cancelled by user",
+	})
+	q.notifyAndClose(jobID, SSEEvent{Event: "result", Data: string(data)})
 }
 
 // stripCodeFences removes markdown code fences that LLMs sometimes add despite instructions.
