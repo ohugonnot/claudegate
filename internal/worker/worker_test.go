@@ -2,11 +2,13 @@ package worker
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 )
 
 // mockClaudePath returns the absolute path to the mock-claude.sh script
@@ -111,5 +113,122 @@ func TestRun_LargeOutput_HandledGracefully(t *testing.T) {
 	}
 	if len(cw.chunks) != 100 {
 		t.Errorf("chunks = %d, want 100", len(cw.chunks))
+	}
+}
+
+func writeScript(t *testing.T, body string) string {
+	t.Helper()
+	script := filepath.Join(t.TempDir(), "fake-claude.sh")
+	if err := os.WriteFile(script, []byte("#!/bin/bash\n"+body), 0o755); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	return script
+}
+
+func TestRun_LongResultLine_ReturnsFullResult(t *testing.T) {
+	t.Parallel()
+	const resultSize = 200 * 1024
+	script := writeScript(t, `printf '{"type":"result","result":"'
+head -c 204800 /dev/zero | tr '\0' a
+printf '"}\n'
+`)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	result, err := Run(ctx, script, "haiku", "hello", "", nil)
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if len(result) != resultSize {
+		t.Errorf("len(result) = %d, want %d", len(result), resultSize)
+	}
+}
+
+func TestRun_LineOverLimit_ReturnsError(t *testing.T) {
+	t.Parallel()
+	script := writeScript(t, `head -c 11534336 /dev/zero | tr '\0' a
+`)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	_, err := Run(ctx, script, "haiku", "hello", "", nil)
+	if err == nil {
+		t.Fatal("expected an error for a line over the output limit")
+	}
+	if ctx.Err() != nil {
+		t.Fatalf("Run hung until the deadline: %v", err)
+	}
+}
+
+// The CLI stays blocked on a full pipe once the reader stops at the limit: Run must not wait for it.
+func TestRun_OutputOverLimitAcrossLines_ReturnsErrorPromptly(t *testing.T) {
+	t.Parallel()
+	// 120000 lines of 100 bytes (12 MB), built with builtins so the kill leaves no child holding stdout.
+	script := writeScript(t, `filler=$(printf '%055d' 0)
+for ((i = 0; i < 120000; i++)); do
+  printf '{"type":"system","subtype":"noise","pad":"%s"}\n' "$filler"
+done
+printf '{"type":"result","result":"never read"}\n'
+`)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	_, err := Run(ctx, script, "haiku", "hello", "", nil)
+	if err == nil || !strings.Contains(err.Error(), "output exceeds") {
+		t.Fatalf("Run error = %v, want an \"output exceeds\" error", err)
+	}
+	if ctx.Err() != nil {
+		t.Fatalf("Run hung until the deadline: %v", err)
+	}
+}
+
+func TestRun_OutputExactlyAtLimit_ReturnsResult(t *testing.T) {
+	t.Parallel()
+	// Blank lines pad the 34-byte result line up to maxOutputBytes exactly.
+	script := writeScript(t, `head -c 10485726 /dev/zero | tr '\0' '\n'
+printf '{"type":"result","result":"done"}\n'
+`)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	result, err := Run(ctx, script, "haiku", "hello", "", nil)
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if result != "done" {
+		t.Errorf("result = %q, want %q", result, "done")
+	}
+}
+
+// The background sleep outlives the killed shell and keeps stdout open.
+func TestRun_CancelledWhileChildHoldsStdout_ReturnsContextError(t *testing.T) {
+	t.Parallel()
+	script := writeScript(t, "sleep 20 &\nsleep 20\n")
+
+	tests := []struct {
+		name       string
+		newContext func() (context.Context, context.CancelFunc)
+		want       error
+	}{
+		{"cancel → context.Canceled", func() (context.Context, context.CancelFunc) {
+			ctx, cancel := context.WithCancel(context.Background())
+			time.AfterFunc(300*time.Millisecond, cancel)
+			return ctx, cancel
+		}, context.Canceled},
+		{"timeout → context.DeadlineExceeded", func() (context.Context, context.CancelFunc) {
+			return context.WithTimeout(context.Background(), 300*time.Millisecond)
+		}, context.DeadlineExceeded},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			ctx, cancel := tt.newContext()
+			defer cancel()
+
+			_, err := Run(ctx, script, "haiku", "hello", "", nil)
+			if !errors.Is(err, tt.want) {
+				t.Fatalf("Run error = %v, want %v", err, tt.want)
+			}
+		})
 	}
 }
