@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -304,5 +305,114 @@ func TestProcessJob_CancelledBeforeMarkProcessing_SkipsJob(t *testing.T) {
 	}
 	if _, err := os.Stat(cliStarted); !os.IsNotExist(err) {
 		t.Errorf("the CLI ran for a cancelled job (stat error = %v)", err)
+	}
+}
+
+// receiveResult returns the next event, failing if the channel closes or stalls.
+func receiveResult(t *testing.T, events chan SSEEvent) SSEEvent {
+	t.Helper()
+	select {
+	case event, ok := <-events:
+		if !ok {
+			t.Fatal("subscriber channel closed without a result event")
+		}
+		return event
+	case <-time.After(2 * time.Second):
+		t.Fatal("no result event for the subscriber")
+	}
+	return SSEEvent{}
+}
+
+func requireClosed(t *testing.T, events chan SSEEvent) {
+	t.Helper()
+	select {
+	case event, ok := <-events:
+		if ok {
+			t.Fatalf("unexpected extra event %+v", event)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("subscriber channel left open")
+	}
+}
+
+func TestCancel_QueuedJob_PublishesResultOnce(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	store := newSQLiteStore(t)
+	if err := store.Create(ctx, &job.Job{ID: "job-q", Prompt: "p", Model: "haiku", CreatedAt: time.Now()}); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	q := New(testConfig(""), store)
+	events := q.Subscribe("job-q")
+
+	if err := store.UpdateStatus(ctx, "job-q", job.StatusCancelled, "", "job cancelled by user"); err != nil {
+		t.Fatalf("UpdateStatus: %v", err)
+	}
+	q.Cancel("job-q")
+
+	event := receiveResult(t, events)
+	if event.Event != "result" || !strings.Contains(event.Data, `"status":"cancelled"`) {
+		t.Errorf("published %s %s, want a cancelled result", event.Event, event.Data)
+	}
+	requireClosed(t, events)
+
+	// The worker later dequeues the cancelled job: must not close or panic again.
+	q.processJob(ctx, "job-q")
+}
+
+func TestProcessJob_SkippedCancelledJob_PublishesResult(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	store := newSQLiteStore(t)
+	if err := store.Create(ctx, &job.Job{ID: "job-s", Prompt: "p", Model: "haiku", CreatedAt: time.Now()}); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if err := store.UpdateStatus(ctx, "job-s", job.StatusCancelled, "", "job cancelled by user"); err != nil {
+		t.Fatalf("UpdateStatus: %v", err)
+	}
+	q := New(testConfig(""), store)
+	events := q.Subscribe("job-s")
+
+	q.processJob(ctx, "job-s")
+
+	event := receiveResult(t, events)
+	if event.Event != "result" || !strings.Contains(event.Data, `"status":"cancelled"`) {
+		t.Errorf("published %s %s, want a cancelled result", event.Event, event.Data)
+	}
+	requireClosed(t, events)
+}
+
+// cancelAfterMarkStore cancels the job right after the worker marked it processing.
+type cancelAfterMarkStore struct {
+	*job.SQLiteStore
+}
+
+func (s cancelAfterMarkStore) MarkProcessing(ctx context.Context, id string) error {
+	if err := s.SQLiteStore.MarkProcessing(ctx, id); err != nil {
+		return err
+	}
+	return s.UpdateStatus(ctx, id, job.StatusCancelled, "", "job cancelled by user")
+}
+
+func TestProcessJob_CancelledBeforeCancelFuncRegistered_StopsRun(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	dir := t.TempDir()
+	cliStarted := filepath.Join(dir, "cli-started")
+	fakeCLI := filepath.Join(dir, "fake-claude.sh")
+	script := "#!/bin/bash\ntouch " + cliStarted + "\necho '{\"type\":\"result\",\"result\":\"ran anyway\"}'\n"
+	if err := os.WriteFile(fakeCLI, []byte(script), 0o755); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	store := newSQLiteStore(t)
+	if err := store.Create(ctx, &job.Job{ID: "job-w", Prompt: "p", Model: "haiku", CreatedAt: time.Now()}); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	q := New(testConfig(fakeCLI), cancelAfterMarkStore{store})
+
+	q.processJob(ctx, "job-w")
+
+	if _, err := os.Stat(cliStarted); !os.IsNotExist(err) {
+		t.Errorf("the CLI ran for a job cancelled before its cancel func existed (stat error = %v)", err)
 	}
 }
