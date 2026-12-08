@@ -64,7 +64,9 @@ func Run(ctx context.Context, claudePath, model, prompt, systemPrompt string, w 
 	}
 
 	var finalResult string
-	scanner := bufio.NewScanner(io.LimitReader(stdout, maxOutputBytes))
+	// One byte over the cap: N reaches zero only when the output really exceeds it.
+	limited := &io.LimitedReader{R: stdout, N: maxOutputBytes + 1}
+	scanner := bufio.NewScanner(limited)
 	scanner.Buffer(make([]byte, 0, initialLineBuffer), maxOutputBytes)
 	for scanner.Scan() {
 		line := scanner.Bytes()
@@ -84,11 +86,20 @@ func Run(ctx context.Context, claudePath, model, prompt, systemPrompt string, w 
 		}
 	}
 
-	if err := scanner.Err(); err != nil {
+	readErr := scanner.Err()
+	overLimit := limited.N == 0
+	if readErr != nil || overLimit {
 		// Stop the CLI: with nobody reading, it would block on a full pipe.
 		cancel()
 		_ = cmd.Wait()
-		return "", fmt.Errorf("read claude output: %w", err)
+		// A cancelled job surfaces here as a closed-pipe read error.
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+		if overLimit {
+			return "", fmt.Errorf("claude output exceeds %d bytes", maxOutputBytes)
+		}
+		return "", fmt.Errorf("read claude output: %w", readErr)
 	}
 
 	if err := cmd.Wait(); err != nil {
