@@ -192,7 +192,12 @@ func (h *Handler) CancelJob(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := h.store.UpdateStatus(r.Context(), id, job.StatusCancelled, "", "job cancelled by user"); err != nil {
+	err = h.store.UpdateStatus(r.Context(), id, job.StatusCancelled, "", "job cancelled by user")
+	if errors.Is(err, job.ErrAlreadyTerminal) {
+		writeError(w, http.StatusConflict, "job already in terminal state")
+		return
+	}
+	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to cancel job")
 		return
 	}

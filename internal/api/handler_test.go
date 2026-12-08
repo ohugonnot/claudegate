@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/claudegate/claudegate/internal/config"
 	"github.com/claudegate/claudegate/internal/job"
@@ -373,5 +374,53 @@ func TestListJobs_Pagination(t *testing.T) {
 	}
 	if int(page2["total"].(float64)) != 3 {
 		t.Errorf("page2 total = %v, want 3", page2["total"])
+	}
+}
+
+// finishAfterGetStore completes the job right after the handler read it as running.
+type finishAfterGetStore struct {
+	*job.SQLiteStore
+}
+
+func (s finishAfterGetStore) Get(ctx context.Context, id string) (*job.Job, error) {
+	readAsRunning, err := s.SQLiteStore.Get(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.UpdateStatus(ctx, id, job.StatusCompleted, "done", ""); err != nil {
+		return nil, err
+	}
+	return readAsRunning, nil
+}
+
+func TestCancelJob_FinishedMeanwhile_Returns409(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	store, err := job.NewSQLiteStore(":memory:")
+	if err != nil {
+		t.Fatalf("NewSQLiteStore: %v", err)
+	}
+	if err := store.Create(ctx, &job.Job{ID: "job-r", Prompt: "p", Model: "haiku", CreatedAt: time.Now()}); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	cfg := testConfig()
+	racingStore := finishAfterGetStore{store}
+	mux := http.NewServeMux()
+	NewHandler(racingStore, queue.New(cfg, racingStore), cfg).RegisterRoutes(mux)
+	srv := httptest.NewServer(Auth(cfg.APIKeys)(mux))
+	t.Cleanup(srv.Close)
+
+	cancelResp := doRequest(t, srv, http.MethodPost, "/api/v1/jobs/job-r/cancel", nil, true)
+	defer cancelResp.Body.Close()
+	if cancelResp.StatusCode != http.StatusConflict {
+		t.Fatalf("cancel: status = %d, want 409", cancelResp.StatusCode)
+	}
+
+	got, err := store.Get(ctx, "job-r")
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	if got.Status != job.StatusCompleted || got.Result != "done" {
+		t.Errorf("job = {%q, %q}, want {completed, done}", got.Status, got.Result)
 	}
 }

@@ -19,6 +19,12 @@ const (
 // ErrJobNotFound is returned by Store.Get when the requested job does not exist.
 var ErrJobNotFound = errors.New("job not found")
 
+// ErrAlreadyTerminal is returned by Store.UpdateStatus when the job already reached a final state.
+var ErrAlreadyTerminal = errors.New("job already in terminal state")
+
+// ErrJobNotQueued is returned by Store.MarkProcessing when the job is no longer waiting, e.g. cancelled meanwhile.
+var ErrJobNotQueued = errors.New("job not queued")
+
 // IsTerminal returns true for statuses that represent a final state.
 func (s Status) IsTerminal() bool {
 	return s == StatusCompleted || s == StatusFailed || s == StatusCancelled

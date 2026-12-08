@@ -9,7 +9,9 @@ import (
 type Store interface {
 	Create(ctx context.Context, j *Job) error
 	Get(ctx context.Context, id string) (*Job, error)
+	// UpdateStatus returns ErrAlreadyTerminal, leaving the job untouched, when it already reached a final state.
 	UpdateStatus(ctx context.Context, id string, status Status, result, errMsg string) error
+	// MarkProcessing returns ErrJobNotQueued, leaving the job untouched, unless it is still queued.
 	MarkProcessing(ctx context.Context, id string) error
 	Delete(ctx context.Context, id string) error
 	// ResetProcessing moves all "processing" jobs back to "queued" and returns their IDs.

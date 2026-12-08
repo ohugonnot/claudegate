@@ -2,6 +2,9 @@ package queue
 
 import (
 	"context"
+	"encoding/json"
+	"os"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
@@ -99,6 +102,9 @@ func (m *mockStore) UpdateStatus(ctx context.Context, id string, status job.Stat
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if j, ok := m.jobs[id]; ok {
+		if j.Status.IsTerminal() {
+			return job.ErrAlreadyTerminal
+		}
 		j.Status = status
 		j.Result = result
 		j.Error = errMsg
@@ -109,9 +115,11 @@ func (m *mockStore) UpdateStatus(ctx context.Context, id string, status job.Stat
 func (m *mockStore) MarkProcessing(ctx context.Context, id string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if j, ok := m.jobs[id]; ok {
-		j.Status = job.StatusProcessing
+	j, ok := m.jobs[id]
+	if !ok || j.Status != job.StatusQueued {
+		return job.ErrJobNotQueued
 	}
+	j.Status = job.StatusProcessing
 	return nil
 }
 
@@ -195,5 +203,106 @@ func TestSubscribeUnsubscribe(t *testing.T) {
 	q.mu.RUnlock()
 	if ok {
 		t.Error("expected subs[job-1] to be cleaned up after unsubscribe")
+	}
+}
+
+func newSQLiteStore(t *testing.T) *job.SQLiteStore {
+	t.Helper()
+	store, err := job.NewSQLiteStore(":memory:")
+	if err != nil {
+		t.Fatalf("NewSQLiteStore: %v", err)
+	}
+	t.Cleanup(func() { store.Close() })
+	return store
+}
+
+func TestFinalizeJob_PublishesStoredState(t *testing.T) {
+	t.Parallel()
+	type outcome struct {
+		Status string `json:"status"`
+		Result string `json:"result"`
+		Error  string `json:"error"`
+	}
+	tests := []struct {
+		name            string
+		cancelledBefore bool
+		want            outcome
+	}{
+		{"still processing → the run's outcome", false, outcome{"completed", "late result", ""}},
+		{"cancelled meanwhile → the stored cancel", true, outcome{"cancelled", "", "job cancelled by user"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := context.Background()
+			store := newSQLiteStore(t)
+			if err := store.Create(ctx, &job.Job{ID: "job-f", Prompt: "p", Model: "haiku", CreatedAt: time.Now()}); err != nil {
+				t.Fatalf("Create: %v", err)
+			}
+			if tt.cancelledBefore {
+				if err := store.UpdateStatus(ctx, "job-f", job.StatusCancelled, "", "job cancelled by user"); err != nil {
+					t.Fatalf("UpdateStatus: %v", err)
+				}
+			}
+			q := New(testConfig(""), store)
+			events := q.Subscribe("job-f")
+
+			q.finalizeJob(ctx, "job-f", job.StatusCompleted, "late result", "", "")
+
+			event := <-events
+			var got outcome
+			if err := json.Unmarshal([]byte(event.Data), &got); err != nil {
+				t.Fatalf("decode %q: %v", event.Data, err)
+			}
+			if event.Event != "result" || got != tt.want {
+				t.Errorf("published %s %+v, want result %+v", event.Event, got, tt.want)
+			}
+		})
+	}
+}
+
+// cancelAfterGetStore cancels the job right after the worker read it as queued.
+type cancelAfterGetStore struct {
+	*job.SQLiteStore
+}
+
+func (s cancelAfterGetStore) Get(ctx context.Context, id string) (*job.Job, error) {
+	readAsQueued, err := s.SQLiteStore.Get(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.UpdateStatus(ctx, id, job.StatusCancelled, "", "job cancelled by user"); err != nil {
+		return nil, err
+	}
+	return readAsQueued, nil
+}
+
+func TestProcessJob_CancelledBeforeMarkProcessing_SkipsJob(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	dir := t.TempDir()
+	cliStarted := filepath.Join(dir, "cli-started")
+	fakeCLI := filepath.Join(dir, "fake-claude.sh")
+	script := "#!/bin/bash\ntouch " + cliStarted + "\necho '{\"type\":\"result\",\"result\":\"ran anyway\"}'\n"
+	if err := os.WriteFile(fakeCLI, []byte(script), 0o755); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	store := newSQLiteStore(t)
+	if err := store.Create(ctx, &job.Job{ID: "job-c", Prompt: "p", Model: "haiku", CreatedAt: time.Now()}); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	q := New(testConfig(fakeCLI), cancelAfterGetStore{store})
+
+	q.processJob(ctx, "job-c")
+
+	got, err := store.Get(ctx, "job-c")
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	if got.Status != job.StatusCancelled || got.StartedAt != nil {
+		t.Errorf("job = {%q, started %v}, want cancelled and never started", got.Status, got.StartedAt)
+	}
+	if _, err := os.Stat(cliStarted); !os.IsNotExist(err) {
+		t.Errorf("the CLI ran for a cancelled job (stat error = %v)", err)
 	}
 }
